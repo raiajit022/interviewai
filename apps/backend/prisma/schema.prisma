@@ -1,0 +1,64 @@
+// Database schema.
+//
+// This file is the single source of truth for the data model. Running
+// `bunx prisma migrate dev` compares it against the database, writes the SQL
+// needed to close the gap into prisma/migrations/, and applies it. Running
+// `bunx prisma generate` turns it into a fully typed TypeScript client.
+//
+// Two tables is all this project needs: an interview, and the messages in it.
+
+generator client {
+  provider = "prisma-client"
+  // Generated into the app rather than node_modules so the types are easy to
+  // find and survive a dependency reinstall. It is gitignored — every clone
+  // regenerates it from this file.
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  // Connection string comes from DATABASE_URL (see prisma.config.ts).
+}
+
+/// One interview session, from GitHub scrape through to final score.
+model Interview {
+  id             String          @id @default(uuid())
+  /// Scraped public repositories, stored as JSONB. Kept as raw JSON because the
+  /// shape is GitHub's to change, we never query inside it, and it exists purely
+  /// to be pasted into the interviewer's prompt.
+  githubMetadata Json
+  status         InterviewStatus
+  /// Out of 10. Defaults to 0 until scoring finishes.
+  score          Int             @default(0)
+  /// Written feedback from the scoring model; null until the interview ends.
+  feedback       String?
+  /// Every turn of the conversation, both sides.
+  conversations  Message[]
+}
+
+/// A single turn in the conversation, from either the interviewer or the candidate.
+model Message {
+  id          String      @id @default(uuid())
+  message     String
+  type        MessageType
+  interviewId String
+  interview   Interview   @relation(fields: [interviewId], references: [id])
+  /// Set by the database on insert. This is what orders the transcript — both
+  /// for display and for the history replayed into a resumed interview.
+  createdAt   DateTime    @default(now())
+}
+
+/// Who said it. "Assistant" is the AI interviewer, "User" is the candidate.
+enum MessageType {
+  User
+  Assistant
+}
+
+enum InterviewStatus {
+  /// Created and GitHub scraped, but the call has not started.
+  Pre
+  /// The voice call is live.
+  InProgress
+  /// The call ended and the transcript has been scored.
+  Done
+}
