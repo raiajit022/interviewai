@@ -18,8 +18,16 @@ import cors from "cors";
 import { PreInterviewBody } from "./types";
 import { scrapeGithub } from "./scrapers/github";
 import { prisma } from "./db";
-import { initSideband, closeSideband } from "./sideband";
+import { initSideband, closeSideband, isSidebandLive } from "./sideband";
 import { calculateResult } from "./result";
+import {
+    PROVIDER,
+    REALTIME_MODEL,
+    callsUrl,
+    getSdpAuthToken,
+    buildSdpRequest,
+    assertConfigured,
+} from "./realtimeProvider";
 
 const app = express();
 const PORT = Number(process.env.PORT ?? 3001);
@@ -46,16 +54,9 @@ app.post("/api/v1/pre-interview", async (req, res) => {
     }
 
     // Accept "https://github.com/name", "github.com/name/" and bare "name".
-    const githubUrl = parsed.data.github.trim().replace(/\/+$/, "");
-    const githubUsername = githubUrl.split("/").pop();
-
-    if (!githubUsername) {
-        res.status(400).json({ message: "Could not read a username from that URL" });
-        return;
-    }
-
     try {
-        const githubData = await scrapeGithub(githubUsername);
+        // Accepts a profile URL, a full repository URL, or a bare username.
+        const githubData = await scrapeGithub(parsed.data.github);
 
         const interview = await prisma.interview.create({
             data: {
@@ -132,32 +133,66 @@ app.post("/api/v1/session/:interviewId", async (req, res) => {
     }
 
     // Voice and model are chosen here, server-side, so the client cannot swap them.
-    const sessionConfig = JSON.stringify({
+    const sessionConfig = {
         type: "realtime",
-        model: "gpt-realtime",
-        audio: { output: { voice: "marin" } },
-    });
+        model: REALTIME_MODEL,
+        audio: {
+            input: {
+                // Semantic VAD decides you have finished speaking based on whether
+                // the sentence sounds complete, not merely on silence. With
+                // eagerness "low" it waits noticeably longer through natural pauses,
+                // which is what stops the interviewer talking over someone who is
+                // still thinking mid-answer.
+                turn_detection: {
+                    type: "semantic_vad",
+                    eagerness: "low",
+                    create_response: true,
+                    interrupt_response: true, // the candidate can still cut in
+                },
+            },
+            output: { voice: "marin" },
+        },
+    };
 
-    const formData = new FormData();
-    formData.set("sdp", req.body);
-    formData.set("session", sessionConfig);
+    // Check configuration before doing any work, so a missing key produces a
+    // precise, actionable message rather than a generic upstream failure.
+    try {
+        assertConfigured();
+    } catch (error) {
+        const message = (error as Error).message;
+        console.error("session setup blocked:", message);
+        res.status(503).json({
+            message,
+            hint:
+                PROVIDER === "azure"
+                    ? "Set AZURE_OPENAI_RESOURCE, AZURE_OPENAI_KEY and AZURE_OPENAI_DEPLOYMENT in apps/backend/.env, then restart the backend."
+                    : "Set OPENAI_KEY in apps/backend/.env, or switch to Azure with REALTIME_PROVIDER=azure.",
+            provider: PROVIDER,
+        });
+        return;
+    }
 
     try {
-        const sdpResponse = await fetch("https://api.openai.com/v1/realtime/calls", {
-            method: "POST",
-            headers: { Authorization: `Bearer ${process.env.OPENAI_KEY}` },
-            body: formData,
-        });
+        // On Azure this mints a short-lived ephemeral secret; on OpenAI it simply
+        // returns the standing API key. Either way the credential never leaves
+        // this server.
+        const token = await getSdpAuthToken(sessionConfig);
+        const { headers, body } = buildSdpRequest(req.body, sessionConfig, token);
+
+        const sdpResponse = await fetch(callsUrl(), { method: "POST", headers, body });
 
         if (!sdpResponse.ok) {
-            throw new Error(`OpenAI returned ${sdpResponse.status}: ${await sdpResponse.text()}`);
+            throw new Error(
+                `${PROVIDER} returned ${sdpResponse.status}: ${await sdpResponse.text()}`,
+            );
         }
 
-        // OpenAI puts the call id in the Location header, e.g. /v1/realtime/calls/abc123.
+        // The call id arrives in the Location header, e.g. /v1/realtime/calls/abc123.
         // We need it to attach the sideband control channel to this specific call.
+        // Both providers behave identically here.
         const callId = sdpResponse.headers.get("Location")?.split("/").pop();
         if (!callId) {
-            throw new Error("OpenAI did not return a call id");
+            throw new Error(`${PROVIDER} did not return a call id`);
         }
 
         const answerSdp = await sdpResponse.text();
@@ -170,8 +205,27 @@ app.post("/api/v1/session/:interviewId", async (req, res) => {
         res.type("application/sdp").send(answerSdp);
     } catch (error) {
         console.error("session setup failed:", error);
-        res.status(502).json({ message: "Could not start the interview session" });
+        // Pass the upstream reason through. This is a self-hosted tool with no
+        // multi-tenancy, and an opaque "something went wrong" turns a two-minute
+        // config fix into an hour of guesswork.
+        res.status(502).json({
+            message: "Could not start the interview session",
+            reason: (error as Error).message,
+            provider: PROVIDER,
+        });
     }
+});
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * 3b. Is the interviewer still alive?
+ *
+ * The browser polls this. The WebRTC audio path can look perfectly healthy while
+ * the control channel behind it has died, in which case the interviewer will
+ * never speak again. Only the browser can rebuild the call, so it needs a way to
+ * ask.
+ * ──────────────────────────────────────────────────────────────────────────── */
+app.get("/api/v1/session/:interviewId/health", (req, res) => {
+    res.json({ live: isSidebandLive(req.params.interviewId) });
 });
 
 /* ────────────────────────────────────────────────────────────────────────────
@@ -291,4 +345,15 @@ app.get("/api/v1/result/:interviewId", async (req, res) => {
     });
 });
 
-app.listen(PORT, () => console.log(`Backend running on http://localhost:${PORT}`));
+app.listen(PORT, () => {
+    console.log(`Backend running on http://localhost:${PORT}`);
+    console.log(`Realtime provider: ${PROVIDER} (model/deployment: ${REALTIME_MODEL})`);
+
+    // Surface a misconfigured provider at boot rather than on the first interview,
+    // when the failure would look like an unexplained 502 to the candidate.
+    try {
+        assertConfigured();
+    } catch (error) {
+        console.warn(`  ⚠ ${(error as Error).message} — interviews will fail until this is set`);
+    }
+});

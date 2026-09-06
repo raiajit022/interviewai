@@ -19,12 +19,12 @@ import { BACKEND_URL } from "@/lib/config";
 import axios from "axios";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router";
-import { Bot, Loader2, PhoneOff, User } from "lucide-react";
+import { AlertCircle, Bot, Loader2, PhoneOff, User } from "lucide-react";
 import { DeepgramClient } from "@deepgram/sdk";
 import { Button } from "./ui/button";
 import { VoiceOrb } from "./VoiceOrb";
 
-type Status = "connecting" | "live" | "ending";
+type Status = "connecting" | "live" | "reconnecting" | "ending" | "failed";
 
 /**
  * Attaches an analyser to an audio stream and returns a function that reports
@@ -77,6 +77,128 @@ export function Interview() {
     const audioCtxRef = useRef<AudioContext | null>(null);
     const rafRef = useRef<number | null>(null);
 
+    // Set only when the candidate clicks "End interview". Everything else — a
+    // dropped network, a call torn down upstream — is treated as recoverable and
+    // triggers a reconnect rather than ending the session.
+    const endedByUserRef = useRef(false);
+    // Guards against two reconnect attempts running at once.
+    const reconnectingRef = useRef(false);
+    const reconnectAttemptsRef = useRef(0);
+    // Held in refs so a reconnect can swap the AI meter without the render loop
+    // losing track of it.
+    const aiMeterRef = useRef<(() => number) | null>(null);
+    const userMeterRef = useRef<(() => number) | null>(null);
+    const healthTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+    /**
+     * Performs the SDP handshake on a peer connection, wiring up the mic track and
+     * the remote-audio handler.
+     *
+     * Split out from setup so a dropped call can be rebuilt without touching the
+     * microphone, the Deepgram socket, or the page — the candidate keeps talking
+     * and a fresh call is negotiated underneath them.
+     */
+    async function connectCall(
+        pc: RTCPeerConnection,
+        micStream: MediaStream,
+        audioCtx: AudioContext,
+        setAiMeter: (m: () => number) => void,
+    ) {
+        const audioEl = document.createElement("audio");
+        audioEl.autoplay = true;
+        pc.ontrack = (e) => {
+            const stream = e.streams[0]!;
+            audioEl.srcObject = stream;
+            setAiMeter(createLevelMeter(audioCtx, stream));
+        };
+
+        pc.addTrack(micStream.getTracks()[0]!);
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+
+        const sdpResponse = await fetch(`${BACKEND_URL}/api/v1/session/${interviewId}`, {
+            method: "POST",
+            body: offer.sdp,
+            headers: { "Content-Type": "application/sdp" },
+        });
+
+        if (!sdpResponse.ok) {
+            // The backend reports precisely what went wrong — a 503 means it is
+            // misconfigured (missing keys), a 502 means the upstream provider
+            // rejected us. Show that verbatim rather than guessing.
+            const detail = await sdpResponse.json().catch(() => null);
+            const parts = [
+                detail?.message ?? `Request failed (HTTP ${sdpResponse.status})`,
+                detail?.reason,
+                detail?.hint,
+            ].filter(Boolean);
+            throw new Error(parts.join("\n\n"));
+        }
+
+        // Applying the answer completes the negotiation and audio starts flowing.
+        await pc.setRemoteDescription({ type: "answer", sdp: await sdpResponse.text() });
+
+        // Watch for the call dropping. Azure tears a call down for reasons outside
+        // our control, and without this the page would sit on "Interview live"
+        // while nothing actually works.
+        pc.onconnectionstatechange = () => {
+            const s = pc.connectionState;
+            if (s === "failed" || s === "disconnected" || s === "closed") {
+                console.warn(`WebRTC connection ${s} — attempting to reconnect`);
+                reconnectCall();
+            }
+        };
+    }
+
+    /**
+     * Rebuilds the call after it drops, without ending the interview.
+     *
+     * The server replays the stored transcript into the new session, so the
+     * interviewer resumes mid-conversation rather than starting over. Retries with
+     * backoff and keeps trying — the interview only ends when the candidate says so.
+     */
+    async function reconnectCall() {
+        if (endedByUserRef.current || reconnectingRef.current) return;
+        reconnectingRef.current = true;
+        setStatus("reconnecting");
+
+        const micStream = userStreamRef.current;
+        const audioCtx = audioCtxRef.current;
+        if (!micStream || !audioCtx) {
+            reconnectingRef.current = false;
+            return;
+        }
+
+        while (!endedByUserRef.current) {
+            reconnectAttemptsRef.current += 1;
+            const attempt = reconnectAttemptsRef.current;
+
+            try {
+                // Drop the dead peer connection before building a new one.
+                pcRef.current?.close();
+                const pc = new RTCPeerConnection();
+                pcRef.current = pc;
+
+                await connectCall(pc, micStream, audioCtx, (m) => (aiMeterRef.current = m));
+
+                console.log(`Reconnected on attempt ${attempt}`);
+                reconnectAttemptsRef.current = 0;
+                reconnectingRef.current = false;
+                setStatus("live");
+                return;
+            } catch (error) {
+                console.error(`Reconnect attempt ${attempt} failed:`, error);
+                // Back off, but cap it — the candidate is waiting, and giving up
+                // entirely would end an interview they never chose to end.
+                const delay = Math.min(1000 * 2 ** Math.min(attempt - 1, 4), 15000);
+                await new Promise((r) => setTimeout(r, delay));
+            }
+        }
+
+        reconnectingRef.current = false;
+    }
+
     useEffect(() => {
         // React may unmount this component while the async setup below is still
         // running. This flag lets each step bail out instead of connecting things
@@ -89,19 +211,8 @@ export function Interview() {
 
             const audioCtx = new AudioContext();
             audioCtxRef.current = audioCtx;
-            let aiMeter: (() => number) | null = null;
-            let userMeter: (() => number) | null = null;
-
-            // ── Play the interviewer's voice ──────────────────────────────────
-            // `ontrack` fires when the remote audio track arrives. We point a
-            // hidden <audio> element at it so it plays, and tap it for the meter.
-            const audioEl = document.createElement("audio");
-            audioEl.autoplay = true;
-            pc.ontrack = (e) => {
-                const stream = e.streams[0]!;
-                audioEl.srcObject = stream;
-                aiMeter = createLevelMeter(audioCtx, stream);
-            };
+            // The interviewer's audio element and meter are wired up inside
+            // connectCall, so that a reconnect re-establishes them too.
 
             // ── Capture the microphone ────────────────────────────────────────
             // Prompts the browser's permission dialog on first use.
@@ -111,7 +222,7 @@ export function Interview() {
                 return;
             }
             userStreamRef.current = micStream;
-            userMeter = createLevelMeter(audioCtx, micStream);
+            userMeterRef.current = createLevelMeter(audioCtx, micStream);
 
             // ── Transcribe the candidate with Deepgram ────────────────────────
             // The token is minted by our backend and lives for a few minutes, so
@@ -127,7 +238,11 @@ export function Interview() {
                     // use "Token <key>" — but that never reaches the browser).
                     Authorization: `Bearer ${data.token}`,
                     model: "nova-3",
-                    language: "en",
+                    // "multi" enables code-switching rather than pinning one language.
+                    // With language: "en" a Hindi or Hinglish answer transcribes as
+                    // garbage, so the stored transcript — and therefore the scoring —
+                    // would be nonsense even though the spoken interview went fine.
+                    language: "multi",
                     // These are serialised into the connection query string, so the
                     // SDK types them as strings rather than booleans.
                     smart_format: "true", // punctuation and capitalisation
@@ -164,7 +279,17 @@ export function Interview() {
                 // attached first. It must be opened explicitly — without this call,
                 // waitForOpen() never resolves.
                 connection.connect();
-                await connection.waitForOpen();
+
+                // waitForOpen() has no internal timeout. Transcription is optional,
+                // so it must never be able to block the interview from starting —
+                // without this race, a Deepgram outage leaves the user on the
+                // "Setting up…" spinner forever with no error ever surfacing.
+                await Promise.race([
+                    connection.waitForOpen(),
+                    new Promise((_, reject) =>
+                        setTimeout(() => reject(new Error("Deepgram did not connect in 8s")), 8000),
+                    ),
+                ]);
 
                 // Ship microphone audio to Deepgram in 250ms chunks.
                 const mediaRecorder = new MediaRecorder(micStream, { mimeType: "audio/webm" });
@@ -187,21 +312,7 @@ export function Interview() {
             // ── WebRTC handshake ──────────────────────────────────────────────
             // Send our microphone track, describe the connection we want in an
             // SDP "offer", and let the backend trade it with OpenAI for an "answer".
-            pc.addTrack(micStream.getTracks()[0]!);
-
-            const offer = await pc.createOffer();
-            await pc.setLocalDescription(offer);
-
-            const sdpResponse = await fetch(`${BACKEND_URL}/api/v1/session/${interviewId}`, {
-                method: "POST",
-                body: offer.sdp,
-                headers: { "Content-Type": "application/sdp" },
-            });
-
-            if (!sdpResponse.ok) throw new Error("Could not start the interview session");
-
-            // Applying the answer completes the negotiation and audio starts flowing.
-            await pc.setRemoteDescription({ type: "answer", sdp: await sdpResponse.text() });
+            await connectCall(pc, micStream, audioCtx, (m) => (aiMeterRef.current = m));
 
             if (cancelled) return;
             setStatus("live");
@@ -210,19 +321,49 @@ export function Interview() {
             // requestAnimationFrame runs about 60 times a second and pauses when
             // the tab is hidden, which is exactly what we want for visuals.
             const tick = () => {
-                if (aiMeter) setAiLevel(aiMeter());
-                if (userMeter) setUserLevel(userMeter());
+                if (aiMeterRef.current) setAiLevel(aiMeterRef.current());
+                if (userMeterRef.current) setUserLevel(userMeterRef.current());
                 rafRef.current = requestAnimationFrame(tick);
             };
             rafRef.current = requestAnimationFrame(tick);
+
+            // ── Watch the control channel, not just the audio path ────────────
+            // WebRTC can stay "connected" while the sideband behind it has died,
+            // in which case the interviewer never speaks again and nothing in the
+            // browser notices. Poll the backend and rebuild the call if it reports
+            // the interviewer is gone.
+            healthTimerRef.current = setInterval(async () => {
+                if (endedByUserRef.current || reconnectingRef.current) return;
+                try {
+                    const { data } = await axios.get(
+                        `${BACKEND_URL}/api/v1/session/${interviewId}/health`,
+                    );
+                    if (!data.live) {
+                        console.warn("Interviewer channel is down — reconnecting");
+                        reconnectCall();
+                    }
+                } catch {
+                    // A failed health check alone is not proof the call is dead.
+                }
+            }, 5000);
         })().catch((error) => {
-            console.error("Interview setup failed:", error);
+            // The screen stays deliberately terse, so the console is the only place
+            // the actual cause appears — keep it detailed.
+            console.error("Interview setup failed:", error?.message ?? error);
+            if (cancelled) return;
+            // Surface the failure instead of leaving the user on a spinner forever.
+            setStatus("failed");
+            cleanup();
         });
 
         // Runs when the component unmounts — including on a refresh or a back
         // navigation. Without this the microphone would stay live.
         return () => {
             cancelled = true;
+            // Leaving the page is an intentional end, not a dropped call — without
+            // this, closing the peer connection would trigger a reconnect loop on a
+            // component that no longer exists.
+            endedByUserRef.current = true;
             cleanup();
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -230,6 +371,7 @@ export function Interview() {
 
     /** Releases the microphone and closes every connection this page opened. */
     function cleanup() {
+        if (healthTimerRef.current) clearInterval(healthTimerRef.current);
         if (rafRef.current) cancelAnimationFrame(rafRef.current);
         if (recorderRef.current?.state !== "inactive") recorderRef.current?.stop();
         if (dgConnectionRef.current?.socket?.readyState === 1) {
@@ -246,6 +388,9 @@ export function Interview() {
      * then moves to the results page.
      */
     async function endInterview() {
+        // Must be set before cleanup(), or closing the peer connection would look
+        // like a dropped call and kick off a reconnect.
+        endedByUserRef.current = true;
         setStatus("ending");
         cleanup();
 
@@ -279,22 +424,49 @@ export function Interview() {
                         <span
                             className={
                                 "relative inline-flex size-2.5 rounded-full " +
-                                (status === "live" ? "bg-emerald-400" : "bg-amber-400")
+                                (status === "live"
+                                    ? "bg-emerald-400"
+                                    : status === "failed"
+                                      ? "bg-red-500"
+                                      : status === "reconnecting"
+                                        ? "bg-orange-400"
+                                        : "bg-amber-400")
                             }
                         />
                     </span>
                     {status === "connecting"
                         ? "Connecting…"
-                        : status === "ending"
-                          ? "Wrapping up…"
-                          : "Interview live"}
+                        : status === "reconnecting"
+                          ? "Reconnecting — keep talking, we'll pick up where you left off"
+                          : status === "ending"
+                            ? "Wrapping up…"
+                            : status === "failed"
+                              ? "Connection failed"
+                              : "Interview live"}
                 </div>
                 <span className="text-sm text-muted-foreground">AI Interview</span>
             </header>
 
             {/* Stage: the two speaking orbs */}
             <div className="flex flex-1 items-center justify-center px-6">
-                {status === "connecting" ? (
+                {status === "failed" ? (
+                    <div className="flex max-w-lg flex-col items-center gap-4 text-center">
+                        <div className="grid size-12 place-items-center rounded-full bg-red-500/10">
+                            <AlertCircle className="size-6 text-red-400" />
+                        </div>
+                        {/* Deliberately terse for the candidate. The diagnostic detail
+                            still reaches the developer console via the catch below. */}
+                        <p className="font-medium">Could not start the interview</p>
+                        <div className="mt-2 flex gap-3">
+                            <Button variant="outline" onClick={() => window.location.reload()}>
+                                Try again
+                            </Button>
+                            <Button variant="ghost" onClick={() => navigate("/")}>
+                                Start over
+                            </Button>
+                        </div>
+                    </div>
+                ) : status === "connecting" ? (
                     <div className="flex flex-col items-center gap-3 text-muted-foreground">
                         <Loader2 className="size-7 animate-spin" />
                         <p className="text-sm">Setting up your interview & microphone…</p>
@@ -321,8 +493,9 @@ export function Interview() {
                 )}
             </div>
 
-            {/* Controls */}
+            {/* Controls — nothing to end if setup never succeeded */}
             <footer className="flex justify-center px-6 py-8">
+                {status !== "failed" && (
                 <Button
                     variant="destructive"
                     size="lg"
@@ -337,6 +510,7 @@ export function Interview() {
                     )}
                     End interview
                 </Button>
+                )}
             </footer>
         </main>
     );

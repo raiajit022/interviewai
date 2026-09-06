@@ -5,8 +5,9 @@ repositories, and then it *talks to you* — a real-time spoken conversation whe
 are grounded in code you've actually written. When you hang up, a language model scores the
 transcript and writes you feedback.
 
-Built with TypeScript, Bun, Express, React, WebRTC, the OpenAI Realtime API, Deepgram,
-Gemini, Prisma and PostgreSQL.
+Built with TypeScript, Bun, Express, React, WebRTC, Deepgram, Gemini, Prisma and PostgreSQL.
+The voice model runs on **either OpenAI directly or Azure AI Foundry** — one environment
+variable switches between them.
 
 ---
 
@@ -29,11 +30,13 @@ Gemini, Prisma and PostgreSQL.
 
 ## What it does
 
-1. **You give it a GitHub URL.** The backend scrapes your public repositories — names,
-   descriptions, star counts — and creates an interview.
-2. **It interviews you out loud.** Your browser opens a WebRTC voice call with OpenAI's
-   Realtime API. The interviewer already knows what you build, so it asks about your actual
-   projects rather than generic trivia.
+1. **You give it a GitHub URL.** Either a profile (`github.com/you`) or a single repository
+   (`github.com/you/project`). The backend scrapes the repositories *and their READMEs*, so
+   the interviewer actually knows what your code does.
+2. **It interviews you out loud.** Your browser opens a WebRTC voice call with the Realtime
+   API. It asks which project you want to discuss, then cross-questions you on it — your
+   design decisions, your trade-offs, what you would change. It speaks English, Hindi or
+   Hinglish, mirroring whatever you use.
 3. **Everything is transcribed.** Deepgram converts your speech to text in real time; the
    interviewer's own turns are captured server-side. Both are stored.
 4. **You get scored.** On hangup, Gemini reads the full transcript and returns a score out of
@@ -51,7 +54,8 @@ Gemini, Prisma and PostgreSQL.
       │          │
       │ 1. HTTP  │ 2. audio (WebRTC / WebSocket)
       │          │
-      │          ├─────────────── voice ──────────────►  OpenAI Realtime API
+      │          ├─────────────── voice ──────────────►  Realtime API
+      │          │                                        (OpenAI or Azure)
       │          │                                              ▲
       │          └────────── microphone copy ─────────►  Deepgram (speech-to-text)
       │                                                         │
@@ -147,7 +151,9 @@ for (const message of interview.conversations) {
     item: {
       type: "message",
       role: isUser ? "user" : "assistant",
-      content: [{ type: isUser ? "input_text" : "text", text: message.message }],
+      // NOTE: "output_text", not "text" — the wrong value is rejected and the replay
+      // silently fails, so every reconnect would restart the interview.
+      content: [{ type: isUser ? "input_text" : "output_text", text: message.message }],
     },
   }));
 }
@@ -187,6 +193,7 @@ All routes are prefixed `/api/v1`.
 | `POST` | `/pre-interview` | `{ github: string }` → `{ id }`. Scrapes GitHub, creates the interview. |
 | `GET` | `/deepgram-token` | → `{ token, expiresIn }`. Short-lived speech-to-text credential. |
 | `POST` | `/session/:interviewId` | Body is a raw SDP offer; returns the SDP answer. Also configures the session. |
+| `GET` | `/session/:interviewId/health` | → `{ live }`. Is the control channel still open? The browser polls this. |
 | `POST` | `/session/user/response/:interviewId` | `{ message: string }`. Stores one transcribed candidate answer. |
 | `POST` | `/interview/:interviewId/end` | Closes the call and triggers scoring exactly once. |
 | `GET` | `/result/:interviewId` | → `{ status, score, feedback, transcript[] }`. Read-only; the UI polls it. |
@@ -198,7 +205,8 @@ All routes are prefixed `/api/v1`.
 ```
 apps/
   backend/                 Bun + Express API (:3001)
-    index.ts               All six HTTP routes
+    index.ts               All seven HTTP routes
+    realtimeProvider.ts    OpenAI vs Azure — URLs, auth and token minting
     sideband.ts            Server-side control WebSocket — prompt, memory, capture
     result.ts              Gemini scoring, with a schema-constrained JSON response
     db.ts                  The single shared Prisma client
@@ -220,8 +228,9 @@ apps/
 
 ## Running it locally
 
-**Prerequisites:** [Bun](https://bun.sh) 1.3+, a PostgreSQL database (tested on 17), and API
-keys for OpenAI (with Realtime access), Deepgram and Google Gemini.
+**Prerequisites:** [Bun](https://bun.sh) 1.3+, a PostgreSQL database (tested on 17), keys for
+Deepgram and Google Gemini, and **one** of: an OpenAI key with Realtime access, or an Azure AI
+Foundry resource with a realtime model deployed.
 
 ```bash
 # 1. Install dependencies for every workspace
@@ -229,7 +238,8 @@ bun install
 
 # 2. Configure the backend
 cp apps/backend/.env.example apps/backend/.env
-#    ...then fill in DATABASE_URL, OPENAI_KEY, DEEPGRAM_API_KEY, GEMINI_API_KEY
+#    ...fill in DATABASE_URL, DEEPGRAM_API_KEY, GEMINI_API_KEY, and either
+#    OPENAI_KEY, or REALTIME_PROVIDER=azure plus the AZURE_OPENAI_* values
 
 # 3. Create the database tables and generate the Prisma client
 cd apps/backend
@@ -271,6 +281,12 @@ local development works; any other host needs HTTPS.
 | Transcript has no candidate messages | `DEEPGRAM_API_KEY` missing — hit `/api/v1/deepgram-token` directly to check |
 | Results page never finishes | Scoring failed; usually a bad `GEMINI_API_KEY` or a renamed model (override with `GEMINI_MODEL`) |
 | GitHub scraping returns 403 | Rate limited at 60 req/hour per IP — wait, or set `PROXY_URL` |
+| `Expected 101 status code` on the sideband | Azure rejects `Authorization: Bearer <standing key>`. It needs the `api-key` header — see `sidebandHeaders()` |
+| Azure returns 404 on the SDP exchange | `AZURE_OPENAI_DEPLOYMENT` is set to the *model* name. It must be the deployment name you chose in Foundry |
+| `conversation_already_has_active_response` | A previous response never completed. Recovery cancels before every nudge; if you see this repeatedly, the session is wedged |
+
+Set `SIDEBAND_DEBUG=1` to log every event the realtime API sends — that trace is how the
+stalling bugs above were actually found.
 
 ---
 
@@ -281,7 +297,11 @@ Backend, in `apps/backend/.env`:
 | Variable | Required | Purpose |
 |---|---|---|
 | `DATABASE_URL` | yes | PostgreSQL connection string |
-| `OPENAI_KEY` | yes | Realtime API — the SDP exchange and the sideband socket |
+| `REALTIME_PROVIDER` | no | `openai` (default) or `azure` |
+| `OPENAI_KEY` | if openai | Realtime API — the SDP exchange and the sideband socket |
+| `AZURE_OPENAI_RESOURCE` | if azure | The `<name>` in `<name>.openai.azure.com` |
+| `AZURE_OPENAI_KEY` | if azure | From the resource's Keys and Endpoint blade |
+| `AZURE_OPENAI_DEPLOYMENT` | if azure | **Your deployment name**, not the model name |
 | `DEEPGRAM_API_KEY` | yes | Exchanged server-side for short-lived browser tokens |
 | `GEMINI_API_KEY` | yes | Post-interview scoring |
 | `GEMINI_MODEL` | no | Override the scoring model name |
@@ -319,6 +339,16 @@ request. Zod schemas are runtime values that both validate and narrow the type.
 **Only finalised transcripts are stored.** Deepgram emits interim guesses that change as you
 speak; keeping those would fill the transcript with half-finished fragments.
 
+**Provider differences live in one module.** `realtimeProvider.ts` holds every difference
+between OpenAI and Azure — host, path, auth header, and whether an ephemeral token is needed.
+`index.ts` and `sideband.ts` never mention a provider, so switching is one line in `.env`.
+
+**Cancel unconditionally instead of tracking state.** Recovery originally tracked whether a
+response was in flight and cancelled only when it believed one was. That failed: Azure does
+not reliably emit `response.done` (one session showed six `response.created` against five
+`response.done`), so the flag stuck and every recovery attempt was rejected. Cancelling every
+time is harmless when nothing is running, and removes the need to model remote state at all.
+
 ---
 
 ## Known limitations
@@ -330,8 +360,9 @@ Honest list — these are deliberate scope choices for a portfolio project, not 
 - **CORS is fully open**, which pairs with the above.
 - **Scoring state is in-process.** If the server restarts between hangup and scoring completing,
   that interview stays unscored. A job queue would fix it.
-- **The interviewer's audio is captured as text only.** OpenAI's history replay accepts text
-  content, so a resumed interview remembers *what* was said, not the audio itself.
-- **No retry on a dropped WebRTC connection.** The candidate has to refresh — which does work,
-  because history is replayed, but it isn't seamless.
+- **The interviewer's audio is captured as text only.** History replay accepts text content,
+  so a resumed interview remembers *what* was said, not how it sounded.
+- **Prompt injection is unaddressed, and READMEs make it worse.** Scraped README text goes
+  straight into the system prompt — up to 6,000 characters of content the candidate controls.
+  This is the largest security hole in the project.
 - **Single-tenant by design.** One interview per link, no dashboard, no history across sessions.

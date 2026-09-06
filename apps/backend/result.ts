@@ -48,6 +48,11 @@ clarity, and whether they actually answered what was asked. Do not penalise them
 transcription errors or filler words; the transcript comes from automatic speech
 recognition and is imperfect.
 
+The interview may be conducted in English, Hindi, or Hinglish (the two mixed in one
+sentence). Judge only the technical substance — never the language chosen, their
+fluency, or their grammar. A correct answer given in Hindi is worth exactly as much
+as the same answer in English. Write your feedback in English regardless.
+
 If the candidate barely spoke or the transcript is essentially empty, say so plainly
 and score accordingly.
 
